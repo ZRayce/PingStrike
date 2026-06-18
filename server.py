@@ -27,10 +27,14 @@ from typing import Any
 
 
 MAX_LINE_BYTES = 4096
-TARGET_LENGTH = 4
+TARGET_MIN_LENGTH = 4
+TARGET_MAX_LENGTH = 8
 ROUND_TIMEOUT_SECONDS = 8.0
 PING_INTERVAL_SECONDS = 2.0
+MAX_SUBMISSIONS_PER_ROUND = 3
+SUBMIT_COOLDOWN_MS = 75.0
 TARGET_ALPHABET = string.ascii_letters + string.digits
+ROUND_TIERS = ("snap", "burst", "breach", "clutch", "ace")
 
 
 def utc_now() -> str:
@@ -84,6 +88,88 @@ def json_dumps_line(payload: dict[str, Any]) -> bytes:
     return (json.dumps(payload, separators=(",", ":"), ensure_ascii=True) + "\n").encode("utf-8")
 
 
+def mismatch_count(expected: str, actual: str) -> int:
+    """Count character mismatches between two target strings.
+
+    Parameters:
+        expected: Server-generated round target.
+        actual: Player-submitted answer.
+
+    Returns:
+        The number of substitutions plus missing or extra characters. This is
+        used only for feedback; scoring still requires an exact match.
+    """
+
+    compared = min(len(expected), len(actual))
+    substitutions = sum(1 for index in range(compared) if expected[index] != actual[index])
+    return substitutions + abs(len(expected) - len(actual))
+
+
+@dataclass(frozen=True)
+class ScoreAward:
+    """Calculated score payload for a winning submission."""
+
+    points: int
+    multiplier: float
+    speed_bonus: int
+    precision_bonus: int
+
+
+def calculate_points(reaction_ms: float, streak: int, target_length: int) -> ScoreAward:
+    """Calculate deterministic round points.
+
+    Parameters:
+        reaction_ms: Latency-adjusted reaction time in milliseconds.
+        streak: Player streak after this win is applied.
+        target_length: Number of characters in the round target.
+
+    Returns:
+        A ``ScoreAward`` containing total points and visible bonus components.
+    """
+
+    safe_reaction = max(0.0, reaction_ms)
+    safe_streak = max(1, streak)
+    safe_length = max(TARGET_MIN_LENGTH, min(TARGET_MAX_LENGTH, target_length))
+    multiplier = 1.0 + min(safe_streak - 1, 12) * 0.25
+    speed_bonus = max(0, int((1600.0 - safe_reaction) / 8.0))
+    precision_bonus = (safe_length - TARGET_MIN_LENGTH) * 20
+    points = int(round((100 + precision_bonus) * multiplier + speed_bonus))
+    return ScoreAward(points=points, multiplier=round(multiplier, 2), speed_bonus=speed_bonus, precision_bonus=precision_bonus)
+
+
+@dataclass(frozen=True)
+class RoundSpec:
+    """Generated round shape for one target broadcast."""
+
+    target: str
+    tier: str
+    timeout_seconds: float
+
+
+def generate_round_spec(round_id: int) -> RoundSpec:
+    """Generate a round target and difficulty tier.
+
+    The target length ramps slowly over time with a small random bump. This
+    keeps early rounds readable while making late streaks feel sharper.
+    """
+
+    ramp = min(TARGET_MAX_LENGTH - TARGET_MIN_LENGTH, max(0, (round_id - 1) // 5))
+    random_bump = secrets.randbelow(2)
+    target_length = min(TARGET_MAX_LENGTH, TARGET_MIN_LENGTH + ramp + random_bump)
+    target = "".join(secrets.choice(TARGET_ALPHABET) for _ in range(target_length))
+    tier_index = min(len(ROUND_TIERS) - 1, target_length - TARGET_MIN_LENGTH)
+    timeout_seconds = max(3.5, ROUND_TIMEOUT_SECONDS - (target_length - TARGET_MIN_LENGTH) * 0.65)
+    return RoundSpec(target=target, tier=ROUND_TIERS[tier_index], timeout_seconds=timeout_seconds)
+
+
+def accuracy_pct(hits: int, attempts: int) -> float:
+    """Return hit accuracy as a percentage rounded for terminal display."""
+
+    if attempts <= 0:
+        return 0.0
+    return round((hits / attempts) * 100.0, 1)
+
+
 @dataclass
 class ClientState:
     """Mutable state for one connected client.
@@ -103,7 +189,14 @@ class ClientState:
     latency_ms: float = 0.0
     score: int = 0
     streak: int = 0
+    best_streak: int = 0
     wins: int = 0
+    attempts: int = 0
+    hits: int = 0
+    misses: int = 0
+    total_reaction_ms: float = 0.0
+    last_submit_ns: int = 0
+    submissions_by_round: dict[int, int] = field(default_factory=dict)
     alive: bool = True
 
 
@@ -117,6 +210,8 @@ class ActiveRound:
 
     round_id: int
     target: str
+    tier: str
+    timeout_seconds: float
     created_ns: int
     sent_ns_by_client: dict[str, int] = field(default_factory=dict)
     closed: bool = False
@@ -242,6 +337,8 @@ class PingStrikeServer:
                     "score": client.score,
                     "wins": client.wins,
                     "streak": client.streak,
+                    "best_streak": client.best_streak,
+                    "accuracy_pct": accuracy_pct(client.hits, client.attempts),
                     "latency_ms": round(client.latency_ms, 2),
                 }
                 for client in self.clients.values()
@@ -261,31 +358,62 @@ class PingStrikeServer:
                         "name": name,
                         "score": int(stats.get("score", 0)),
                         "wins": int(stats.get("wins", 0)),
+                        "best_streak": int(stats.get("best_streak", 0)),
+                        "accuracy_pct": float(stats.get("accuracy_pct", 0.0)),
                         "best_reaction_ms": stats.get("best_reaction_ms"),
                     }
                 )
         return sorted(rows, key=lambda row: (-row["score"], row["name"]))[:limit]
 
-    def update_leaderboard(self, winner: ClientState, reaction_ms: float, points: int) -> None:
-        """Apply a winning round to the persistent leaderboard."""
+    def leaderboard_player(self, name: str, connected_at: str) -> dict[str, Any]:
+        """Return a mutable persistent player record with all current fields."""
 
         players = self.leaderboard.setdefault("players", {})
-        player = players.setdefault(
-            winner.name,
+        return players.setdefault(
+            name,
             {
                 "score": 0,
                 "wins": 0,
+                "hits": 0,
+                "attempts": 0,
+                "best_streak": 0,
+                "accuracy_pct": 0.0,
                 "best_reaction_ms": None,
-                "last_seen": winner.connected_at,
+                "average_reaction_ms": None,
+                "last_seen": connected_at,
             },
         )
+
+    def update_leaderboard_miss(self, client: ClientState) -> None:
+        """Persist one failed attempt for long-term accuracy tracking."""
+
+        player = self.leaderboard_player(client.name, client.connected_at)
+        player["attempts"] = int(player.get("attempts", 0)) + 1
+        player["accuracy_pct"] = accuracy_pct(int(player.get("hits", 0)), int(player["attempts"]))
+        player["last_seen"] = utc_now()
+        self.save_leaderboard()
+
+    def update_leaderboard(self, winner: ClientState, reaction_ms: float, points: int) -> None:
+        """Apply a winning round and successful attempt to persistent JSON."""
+
+        player = self.leaderboard_player(winner.name, winner.connected_at)
         player["score"] = int(player.get("score", 0)) + points
         player["wins"] = int(player.get("wins", 0)) + 1
+        player["hits"] = int(player.get("hits", 0)) + 1
+        player["attempts"] = int(player.get("attempts", 0)) + 1
+        player["best_streak"] = max(int(player.get("best_streak", 0)), winner.best_streak)
+        player["accuracy_pct"] = accuracy_pct(int(player["hits"]), int(player["attempts"]))
         player["last_seen"] = utc_now()
         best = player.get("best_reaction_ms")
         rounded_reaction = round(reaction_ms, 2)
         if best is None or rounded_reaction < float(best):
             player["best_reaction_ms"] = rounded_reaction
+        current_average = player.get("average_reaction_ms")
+        if current_average is None:
+            player["average_reaction_ms"] = rounded_reaction
+        else:
+            wins = max(1, int(player["wins"]))
+            player["average_reaction_ms"] = round(((float(current_average) * (wins - 1)) + rounded_reaction) / wins, 2)
         self.save_leaderboard()
 
     def add_client(self, raw_sock: socket.socket, address: tuple[str, int]) -> None:
@@ -390,6 +518,10 @@ class PingStrikeServer:
             self.handle_submit(client, payload)
             return
 
+        if message_type == "leaderboard":
+            self.send_json(client, {"type": "leaderboard", "leaderboard": self.leaderboard_top()})
+            return
+
         self.send_json(client, {"type": "error", "error": "unknown_message_type"})
 
     def handle_submit(self, client: ClientState, payload: dict[str, Any]) -> None:
@@ -404,6 +536,7 @@ class PingStrikeServer:
 
         result_payload: dict[str, Any] | None = None
         miss_payload: dict[str, Any] | None = None
+        rate_limited = False
 
         with self.state_lock:
             active = self.active_round
@@ -414,15 +547,36 @@ class PingStrikeServer:
                 self.send_json(client, {"type": "late", "message": "Round already closed."})
                 return
 
+            if client.last_submit_ns and (received_ns - client.last_submit_ns) / 1_000_000.0 < SUBMIT_COOLDOWN_MS:
+                rate_limited = True
+            client.last_submit_ns = received_ns
+            if rate_limited:
+                self.send_json(client, {"type": "error", "error": "submit_rate_limited"})
+                return
+
+            submissions = client.submissions_by_round.get(round_id, 0) + 1
+            client.submissions_by_round[round_id] = submissions
+            if submissions > MAX_SUBMISSIONS_PER_ROUND:
+                client.streak = 0
+                self.send_json(client, {"type": "error", "error": "round_submission_limit"})
+                return
+
             sent_ns = active.sent_ns_by_client.get(client.client_id, active.created_ns)
             reaction_ms = max(0.0, ((received_ns - sent_ns) / 1_000_000.0) - client.latency_ms)
+            client.attempts += 1
 
             if answer != active.target:
                 client.streak = 0
+                client.misses += 1
+                distance = mismatch_count(active.target, answer)
+                attempts_left = max(0, MAX_SUBMISSIONS_PER_ROUND - submissions)
+                self.update_leaderboard_miss(client)
                 miss_payload = {
                     "type": "miss",
                     "round_id": active.round_id,
-                    "message": "Incorrect target. Streak reset.",
+                    "mismatches": distance,
+                    "attempts_left": attempts_left,
+                    "message": f"Incorrect target. {distance} mismatch(es). {attempts_left} attempt(s) left. Streak reset.",
                 }
                 self.write_log(
                     "round_miss",
@@ -430,15 +584,18 @@ class PingStrikeServer:
                     name=client.name,
                     round_id=active.round_id,
                     reaction_ms=round(reaction_ms, 2),
+                    mismatches=distance,
                 )
             else:
                 active.closed = True
                 active.winner_id = client.client_id
                 new_streak = client.streak + 1
-                multiplier = 1.0 + min(new_streak - 1, 12) * 0.25
-                speed_bonus = max(0, int((1500.0 - reaction_ms) / 10.0))
-                points = int(round((100 * multiplier) + speed_bonus))
+                award = calculate_points(reaction_ms, new_streak, len(active.target))
                 client.streak = new_streak
+                client.best_streak = max(client.best_streak, client.streak)
+                client.hits += 1
+                client.total_reaction_ms += reaction_ms
+                points = award.points
                 client.score += points
                 client.wins += 1
 
@@ -454,8 +611,11 @@ class PingStrikeServer:
                     "winner": client.name,
                     "reaction_ms": round(reaction_ms, 2),
                     "latency_ms": round(client.latency_ms, 2),
+                    "tier": active.tier,
                     "streak": client.streak,
-                    "multiplier": round(multiplier, 2),
+                    "multiplier": award.multiplier,
+                    "speed_bonus": award.speed_bonus,
+                    "precision_bonus": award.precision_bonus,
                     "points": points,
                     "scoreboard": self.scoreboard(),
                     "leaderboard": self.leaderboard_top(),
@@ -467,6 +627,7 @@ class PingStrikeServer:
                     round_id=active.round_id,
                     reaction_ms=round(reaction_ms, 2),
                     latency_ms=round(client.latency_ms, 2),
+                    tier=active.tier,
                     streak=client.streak,
                     points=points,
                 )
@@ -499,12 +660,22 @@ class PingStrikeServer:
             if not clients:
                 continue
 
-            target = "".join(secrets.choice(TARGET_ALPHABET) for _ in range(TARGET_LENGTH))
+            spec = generate_round_spec(self.next_round_id)
             with self.state_lock:
                 round_id = self.next_round_id
                 self.next_round_id += 1
-                active = ActiveRound(round_id=round_id, target=target, created_ns=monotonic_ns())
+                active = ActiveRound(
+                    round_id=round_id,
+                    target=spec.target,
+                    tier=spec.tier,
+                    timeout_seconds=spec.timeout_seconds,
+                    created_ns=monotonic_ns(),
+                )
                 self.active_round = active
+                for client in clients:
+                    for old_round_id in list(client.submissions_by_round):
+                        if old_round_id < round_id - 4:
+                            client.submissions_by_round.pop(old_round_id, None)
 
             for client in clients:
                 sent_ns = monotonic_ns()
@@ -516,13 +687,14 @@ class PingStrikeServer:
                     {
                         "type": "round",
                         "round_id": round_id,
-                        "target": target,
-                        "timeout_ms": int(ROUND_TIMEOUT_SECONDS * 1000),
+                        "target": spec.target,
+                        "tier": spec.tier,
+                        "timeout_ms": int(spec.timeout_seconds * 1000),
                     },
                 )
 
-            self.write_log("round_started", round_id=round_id, target=target, players=len(clients))
-            deadline = time.monotonic() + ROUND_TIMEOUT_SECONDS
+            self.write_log("round_started", round_id=round_id, target=spec.target, tier=spec.tier, players=len(clients))
+            deadline = time.monotonic() + spec.timeout_seconds
             while time.monotonic() < deadline and not self.stop_event.is_set():
                 with self.state_lock:
                     if active.closed:
@@ -543,7 +715,7 @@ class PingStrikeServer:
                         "leaderboard": self.leaderboard_top(),
                     }
             if timeout_payload is not None:
-                self.write_log("round_timeout", round_id=round_id, target=target)
+                self.write_log("round_timeout", round_id=round_id, target=spec.target, tier=spec.tier)
                 self.broadcast(timeout_payload)
 
     def serve_forever(self) -> None:
@@ -651,4 +823,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
-

@@ -143,12 +143,13 @@ class PingStrikeClient:
         if message_type == "round":
             round_id = payload.get("round_id")
             target = payload.get("target")
+            tier = payload.get("tier", "snap")
             if isinstance(round_id, int) and isinstance(target, str):
                 with self.round_lock:
                     self.current_round_id = round_id
                     self.current_target = target
                 self.write_line("")
-                self.write_line(f"ROUND {round_id} TARGET: {target}")
+                self.write_line(f"ROUND {round_id} [{tier}] TARGET: {target}")
                 self.write_prompt()
             return
 
@@ -166,17 +167,26 @@ class PingStrikeClient:
             self.write_line("")
             self.write_line(
                 "WINNER {winner} | target={target} | reaction={reaction}ms | "
-                "latency={latency}ms | streak={streak} | x{multiplier} | +{points}".format(
+                "latency={latency}ms | tier={tier} | streak={streak} | "
+                "x{multiplier} | speed+{speed} precision+{precision} | +{points}".format(
                     winner=payload.get("winner"),
                     target=payload.get("target"),
                     reaction=payload.get("reaction_ms"),
                     latency=payload.get("latency_ms"),
+                    tier=payload.get("tier", "snap"),
                     streak=payload.get("streak"),
                     multiplier=payload.get("multiplier"),
+                    speed=payload.get("speed_bonus", 0),
+                    precision=payload.get("precision_bonus", 0),
                     points=payload.get("points"),
                 )
             )
             self.print_scoreboard(payload.get("scoreboard", []))
+            self.write_prompt()
+            return
+
+        if message_type == "leaderboard":
+            self.print_leaderboard(payload.get("leaderboard", []))
             self.write_prompt()
             return
 
@@ -207,13 +217,38 @@ class PingStrikeClient:
                 continue
             self.write_line(
                 "{rank:>2}. {name:<16} score={score:<5} wins={wins:<3} "
-                "streak={streak:<2} latency={latency}ms".format(
+                "streak={streak:<2} best={best:<2} acc={accuracy:>5}% latency={latency}ms".format(
                     rank=index,
                     name=str(row.get("name", "?"))[:16],
                     score=row.get("score", 0),
                     wins=row.get("wins", 0),
                     streak=row.get("streak", 0),
+                    best=row.get("best_streak", 0),
+                    accuracy=row.get("accuracy_pct", 0.0),
                     latency=row.get("latency_ms", 0),
+                )
+            )
+
+    def print_leaderboard(self, rows: Any) -> None:
+        """Render the persistent global leaderboard."""
+
+        if not isinstance(rows, list) or not rows:
+            self.write_line("leaderboard is empty")
+            return
+        self.write_line("GLOBAL LEADERBOARD")
+        for index, row in enumerate(rows[:10], start=1):
+            if not isinstance(row, dict):
+                continue
+            self.write_line(
+                "{rank:>2}. {name:<16} score={score:<6} wins={wins:<4} "
+                "best_streak={best:<3} acc={accuracy:>5}% best_rxn={reaction}ms".format(
+                    rank=index,
+                    name=str(row.get("name", "?"))[:16],
+                    score=row.get("score", 0),
+                    wins=row.get("wins", 0),
+                    best=row.get("best_streak", 0),
+                    accuracy=row.get("accuracy_pct", 0.0),
+                    reaction=row.get("best_reaction_ms", "-"),
                 )
             )
 
@@ -232,7 +267,7 @@ class PingStrikeClient:
     def interactive_loop(self) -> None:
         """Read player input and submit it against the latest active round."""
 
-        self.write_line("Type the target exactly. Use /quit to exit.")
+        self.write_line("Type the target exactly. Use /board for leaderboard or /quit to exit.")
         while self.running.is_set():
             try:
                 answer = input("> ").strip()
@@ -244,6 +279,13 @@ class PingStrikeClient:
             if answer == "/quit":
                 self.running.clear()
                 break
+            if answer == "/board":
+                try:
+                    self.send_json({"type": "leaderboard"})
+                except OSError as exc:
+                    self.write_line(f"failed to request leaderboard: {exc}")
+                    self.running.clear()
+                continue
             with self.round_lock:
                 round_id = self.current_round_id
             if round_id is None:
@@ -361,4 +403,3 @@ def main(argv: list[str]) -> int:
 
 if __name__ == "__main__":
     raise SystemExit(main(sys.argv[1:]))
-
